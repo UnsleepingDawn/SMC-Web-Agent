@@ -5,6 +5,7 @@ import { PosterBarChart } from "@/components/poster/PosterBarChart";
 import { PosterSection, PosterStatPill } from "@/components/poster/PosterBlocks";
 import type { PosterDataBundle } from "@/hooks/usePosterData";
 import { nextSeminar, weekPeriod } from "@/lib/dashboardWeek";
+import { filterMissedByName } from "@/lib/missedChart";
 import { Semester, WEEKDAY_NAMES } from "@/lib/schema";
 
 interface WeeklyPosterProps {
@@ -85,6 +86,18 @@ export function WeeklyPoster({
 		.filter((row) => row.absent >= ABSENT_THRESHOLD)
 		.sort((a, b) => b.absent - a.absent || b.late - a.late || a.name.localeCompare(b.name, "zh"));
 	const absentNames = dailyChart.map((row) => row.name);
+
+	// The missed charts only name the people who owe something this week; the
+	// bar heights stay accumulated, matching the dashboard cards.
+	const weeklyMissedChart = filterMissedByName(
+		weeklyMissed?.chart ?? [],
+		(weeklyStats?.missing ?? []).map((member) => member.name),
+	);
+	const seminarAbsentNames = seminarAttendance?.absent ?? [];
+	const seminarMissedChart = filterMissedByName(
+		seminarMissed?.chart ?? [],
+		seminarAbsentNames,
+	);
 
 	const weeklyTotal = weeklyStats?.total_count ?? 0;
 	const weeklyPercent =
@@ -170,24 +183,26 @@ export function WeeklyPoster({
 							</span>
 						</p>
 
-						<div className="space-y-[16px] border-t border-border pt-[28px]">
-							<p className="text-[30px] font-medium">缺交次数</p>
-							<PosterBarChart
-								data={(weeklyMissed?.chart ?? []).map((row) => ({
-									name: row.name,
-									values: [row.missed],
-									highlight: row.never_submitted,
-								}))}
-								series={[{ className: "bg-amber-500" }]}
-								highlightClassName="bg-rose-500"
-								legend={[
-									{ label: "从未提交", className: "bg-rose-500" },
-									{ label: "提交过但有缺交", className: "bg-amber-500" },
-								]}
-								emptyText="还没有缺交记录。"
-								plotWidth={PLOT_WIDTH}
-							/>
-						</div>
+						{weeklyMissedChart.length > 0 ? (
+							<div className="space-y-[16px] border-t border-border pt-[28px]">
+								<p className="text-[30px] font-medium">缺交次数（自上次提交以来）</p>
+								<PosterBarChart
+									data={weeklyMissedChart.map((row) => ({
+										name: row.name,
+										values: [row.missed],
+										highlight: row.never_submitted,
+									}))}
+									series={[{ className: "bg-amber-500" }]}
+									highlightClassName="bg-rose-500"
+									legend={[
+										{ label: "从未提交", className: "bg-rose-500" },
+										{ label: "提交过但有缺交", className: "bg-amber-500" },
+									]}
+									emptyText="该周没有缺交记录。"
+									plotWidth={PLOT_WIDTH}
+								/>
+							</div>
+						) : null}
 					</div>
 				</PosterSection>
 
@@ -248,7 +263,7 @@ export function WeeklyPoster({
 								<p className="text-[28px] leading-snug">
 									<span className="font-medium">本周未出勤：</span>
 									<span className="text-muted-foreground">
-										{formatNameList(seminarAttendance.absent)}
+										{formatNameList(seminarAbsentNames)}
 									</span>
 								</p>
 							</>
@@ -258,24 +273,26 @@ export function WeeklyPoster({
 							</p>
 						)}
 
-						<div className="space-y-[16px] border-t border-border pt-[28px]">
-							<p className="text-[30px] font-medium">缺勤次数</p>
-							<PosterBarChart
-								data={(seminarMissed?.chart ?? []).map((row) => ({
-									name: row.name,
-									values: [row.missed],
-									highlight: row.never_attended,
-								}))}
-								series={[{ className: "bg-amber-500" }]}
-								highlightClassName="bg-rose-500"
-								legend={[
-									{ label: "从未出勤", className: "bg-rose-500" },
-									{ label: "出勤过但有缺勤", className: "bg-amber-500" },
-								]}
-								emptyText="还没有缺勤记录。"
-								plotWidth={PLOT_WIDTH}
-							/>
-						</div>
+						{seminarMissedChart.length > 0 ? (
+							<div className="space-y-[16px] border-t border-border pt-[28px]">
+								<p className="text-[30px] font-medium">缺勤次数（自上次出勤以来）</p>
+								<PosterBarChart
+									data={seminarMissedChart.map((row) => ({
+										name: row.name,
+										values: [row.missed],
+										highlight: row.never_attended,
+									}))}
+									series={[{ className: "bg-amber-500" }]}
+									highlightClassName="bg-rose-500"
+									legend={[
+										{ label: "从未出勤", className: "bg-rose-500" },
+										{ label: "出勤过但有缺勤", className: "bg-amber-500" },
+									]}
+									emptyText="该周没有缺勤记录。"
+									plotWidth={PLOT_WIDTH}
+								/>
+							</div>
+						) : null}
 					</div>
 				</PosterSection>
 			</div>

@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { MissedBarChart } from "@/components/common/MissedBarChart";
 import { useWeeklyReportMissed } from "@/hooks/useWeeklyReportMissed";
 import { useWeeklyReports } from "@/hooks/useWeeklyReports";
+import { filterMissedByName } from "@/lib/missedChart";
 
 interface WeeklyReportOverviewProps {
 	semesterId: string;
@@ -31,11 +32,20 @@ export function WeeklyReportOverview({
 	const total = stats?.total_count ?? 0;
 	const percent = total === 0 ? 0 : Math.round(((stats?.submitted_count ?? 0) / total) * 100);
 
+	// The chart only names people who owe a report this week; the bar height is
+	// still their accumulated misses, because that is what the card is about.
+	const missedChart = filterMissedByName(
+		missed?.chart ?? [],
+		(stats?.missing ?? []).map((member) => member.name),
+	);
+
 	return (
 		<Card>
 			<CardHeader>
 				<CardTitle>周报提交进度</CardTitle>
-				<CardDescription>第 {week ?? "-"} 周的提交情况。</CardDescription>
+				<CardDescription>
+					第 {week ?? "-"} 周的提交情况，以及各人自上次提交周报后的累计缺交周数。
+				</CardDescription>
 			</CardHeader>
 			<CardContent>
 				{isLoading ? (
@@ -73,20 +83,20 @@ export function WeeklyReportOverview({
 								<Loader2 className="h-3 w-3 animate-spin" />
 								正在统计缺交次数...
 							</div>
-						) : (
+						) : missedChart.length > 0 ? (
 							<MissedBarChart
 								height={72}
-								data={(missed?.chart ?? []).map((row) => ({
+								data={missedChart.map((row) => ({
 									name: row.name,
 									missed: row.missed,
 									never: row.never_submitted,
 								}))}
-								emptyText="还没有缺交记录。"
+								emptyText="该周没有缺交记录。"
 								unit="缺交"
 								neverLabel="从未提交"
 								missedLabel="提交过但有缺交"
 							/>
-						)}
+						) : null}
 						<Link
 							href="/weekly-reports"
 							className="inline-block text-sm text-blue-600 hover:underline dark:text-blue-400"
