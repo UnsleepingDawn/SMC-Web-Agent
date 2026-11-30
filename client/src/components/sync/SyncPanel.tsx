@@ -25,7 +25,7 @@ const TASK_LABELS: Record<SyncTask, string> = {
 	attendance_group: "考勤组名单",
 	daily_attendance: "日常考勤（打卡）",
 	seminar_attendance: "组会考勤（打卡流水）",
-	seminar_leaves: "组会请假",
+	seminar_leaves: "组会请假（多维表格 + 飞书假勤）",
 	schedule: "课表",
 };
 

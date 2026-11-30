@@ -7,6 +7,7 @@ and the parsing happen in the jobs worker, reachable through ``/api/sync``.
 from __future__ import annotations
 
 import logging
+import re
 from io import BytesIO
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -59,11 +60,34 @@ def _resolve_semester(db: Session, semester_id: str):
     return db_semester
 
 
+# Paste separators accepted by the manual rosters: newline, both comma widths,
+# 顿号, both semicolon widths, tab, full-width space, and a run of spaces. A
+# single half-width space is not a separator so an English name stays whole.
+_NAME_SEPARATORS = re.compile(r"[\r\n,，、;；\t\u3000]+| {2,}")
+
+
 def _clean_names(names: Optional[List[str]]) -> List[str]:
-    """Trim blank entries from a pasted roster, keeping the order."""
+    """Trim blank entries from a pasted roster, keeping the order.
+
+    The page sends one entry per name already, but the endpoint is public to
+    any caller, so an entry that still carries separators is split here too.
+    Pure numbers are dropped for the same reason the page drops them: an
+    indexed paste would otherwise store the index as a member.
+    """
     if not names:
         return []
-    return [name.strip() for name in names if name and name.strip()]
+    seen: set[str] = set()
+    cleaned: List[str] = []
+    for item in names:
+        if not item:
+            continue
+        for part in _NAME_SEPARATORS.split(str(item)):
+            name = part.strip().strip("|/\\").strip()
+            if not name or name.isdigit() or name in seen:
+                continue
+            seen.add(name)
+            cleaned.append(name)
+    return cleaned
 
 
 class ManualRequest(BaseModel):
@@ -228,9 +252,14 @@ def build_seminar_summary(db: Session, semester, week: int) -> Dict[str, Any]:
     )
 
     # The effective leave list prefers a manual overwrite over the synced rows.
+    # Without one, the leave bitable and the approved Feishu attendance leaves
+    # are merged, because either record excuses the week.
     leaves = seminar_leave_crud.list_by_week(db, semester_id=semester.id, week=week)
     leave_names = {str(row.member_name) for row in leaves}
-    has_leave_override = any(row.source != "flow" for row in leaves)
+    manual_leave = seminar_leave_crud.manual_names_by_week(
+        db, semester_id=semester.id, week=week
+    )
+    has_leave_override = bool(manual_leave)
 
     period = safe_day_period(semester.default_seminar_start_time) or "晚上"
     schedule = schedule_entry_crud.list_by_weekday(
@@ -283,10 +312,14 @@ def build_seminar_summary(db: Session, semester, week: int) -> Dict[str, Any]:
         "flow_attended": flow_attended,
         "flow_absent": absent_from(set(flow_attended)),
         "has_override": has_override,
+        # What the page refills its textarea with: the saved manual list only,
+        # never the clock-in roster echoed back as if it had been typed.
+        "manual_attended": override_attended,
         "has_leave_override": has_leave_override,
         "leave": [
             {"member_name": row.member_name, "reason": row.reason} for row in leaves
         ],
+        "manual_leave": manual_leave,
         "course_exempt": course_exempt,
         "source": "manual" if has_override else "flow",
     }

@@ -290,11 +290,30 @@ def start_sync(
             },
         )
     elif payload.task == "seminar_leaves":
+        # The approvals half of this sync needs the same window the clock-in
+        # lookup uses, so a leave covering only part of the slot is judged
+        # against the occurrence itself rather than against the whole day.
+        leave_weekday = seminar_weekday(db, db_semester, payload.week)
+        leave_date = week_date(db_semester.start_date, payload.week, leave_weekday)
+        leave_from = shift_hhmm(
+            db_semester.default_seminar_start_time, -SEMINAR_FLOW_GRACE_MINUTES
+        )
+        leave_to = shift_hhmm(
+            db_semester.default_seminar_end_time, SEMINAR_FLOW_GRACE_MINUTES
+        )
+        leave_users = _attendance_users(db, db_semester)
         job_id = feishu_jobs.sync_seminar_leaves(
             run_id=run.id,
             app_token=db_semester.seminar_leave_app_token,
             table_id=db_semester.seminar_leave_table_id,
             week=payload.week,
+            seminar_date=leave_date.isoformat(),
+            window_from=_timestamp_seconds(leave_date, leave_from),
+            window_to=_timestamp_seconds(leave_date, leave_to),
+            user_ids=[user_id for user_id, _ in leave_users],
+            user_id_to_name={
+                user_id: name for user_id, name in leave_users if name
+            },
         )
     else:  # schedule
         job_id = feishu_jobs.sync_schedule(

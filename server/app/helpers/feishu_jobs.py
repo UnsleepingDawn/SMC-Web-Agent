@@ -167,6 +167,11 @@ class FeishuJobsClient:
         app_token: str,
         table_id: str,
         week: int,
+        seminar_date: Optional[str] = None,
+        window_from: Optional[int] = None,
+        window_to: Optional[int] = None,
+        user_ids: Optional[list[str]] = None,
+        user_id_to_name: Optional[Dict[str, str]] = None,
     ) -> str:
         return self._submit(
             "sync_seminar_leaves",
@@ -175,6 +180,11 @@ class FeishuJobsClient:
                 "app_token": app_token,
                 "table_id": table_id,
                 "week": week,
+                "seminar_date": seminar_date,
+                "window_from": window_from,
+                "window_to": window_to,
+                "user_ids": user_ids or [],
+                "user_id_to_name": user_id_to_name or {},
             },
             queue="feishu_sync",
         )

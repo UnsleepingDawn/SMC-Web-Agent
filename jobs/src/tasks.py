@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo
 
 import requests
 from celery import shared_task  # type: ignore
@@ -19,7 +21,9 @@ from src.feishu.attendance import (
     group_user_ids,
     list_group_users,
     query_daily_stats,
+    query_user_approvals,
     query_user_flows,
+    query_user_remedies,
     stats_field_codes,
 )
 from src.feishu.bitable import search_records
@@ -29,8 +33,9 @@ from src.feishu.message import send_post, send_text
 from src.parsers.attendance_parser import (
     daily_attendance_rows,
     observed_seminar_names,
+    remedy_seminar_names,
 )
-from src.parsers.leave_parser import leave_rows
+from src.parsers.leave_parser import approval_leave_rows, leave_rows
 from src.parsers.member_parser import merge_members, seminar_member_rows
 from src.parsers.schedule_parser import schedule_rows
 from src.parsers.seminar_parser import build_seminars
@@ -42,6 +47,10 @@ from src.webhook import report_notification_result, report_sync_result
 
 logger = logging.getLogger(__name__)
 
+# The tenant is in Shanghai, and the approvals report their times as local wall
+# clock strings, so both sides of the comparison are read in this zone.
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
 
 def _client() -> FeishuClient:
     app_id, app_secret = get_feishu_credentials()
@@ -50,6 +59,62 @@ def _client() -> FeishuClient:
 
 def _attendance_group_name() -> str:
     return os.getenv("FEISHU_ATTENDANCE_GROUP_NAME", "SMC考勤")
+
+
+def _approval_leaves(
+    client: FeishuClient,
+    *,
+    seminar_date: Optional[str],
+    window_from: Optional[int],
+    window_to: Optional[int],
+    user_ids: list[str],
+    user_id_to_name: Dict[str, str],
+) -> list[Dict[str, Any]]:
+    """Approved attendance leaves that overlap the seminar window.
+
+    Returns an empty list whenever an input the comparison needs is missing,
+    and never raises: the leave bitable half of the sync has to land even when
+    the approvals endpoint is unavailable or not permitted.
+    """
+    if not seminar_date or not user_ids or window_from is None or window_to is None:
+        return []
+    try:
+        moment = date_from_iso(seminar_date)
+    except ValueError:
+        logger.warning("Bad seminar date %r, skipping leave approvals", seminar_date)
+        return []
+    # The approvals endpoint rejects dates beyond tomorrow, which is where a
+    # seminar that has not happened yet would fall. The day before is included
+    # so a leave that started then and runs into the seminar is still returned;
+    # the overlap filter below drops everything that does not really overlap.
+    check_to = min(moment, date.today() + timedelta(days=1))
+    check_from = check_to - timedelta(days=1)
+    try:
+        approvals = query_user_approvals(
+            client,
+            user_ids=user_ids,
+            check_date_from=check_from,
+            check_date_to=check_to,
+        )
+    except Exception as exc:  # noqa: BLE001 - the bitable half still applies
+        logger.warning("Skipping leave-approval lookup: %s", exc)
+        return []
+    return approval_leave_rows(
+        approvals,
+        id_to_name=user_id_to_name,
+        window_from=_local_naive(window_from),
+        window_to=_local_naive(window_to),
+    )
+
+
+def _local_naive(seconds: int) -> datetime:
+    """A seconds timestamp as Shanghai wall-clock time, without a tzinfo.
+
+    The approval payload prints local wall-clock strings, so the comparison
+    has to happen in the same naive shape; mixing aware and naive datetimes
+    would raise instead of comparing.
+    """
+    return datetime.fromtimestamp(seconds, SHANGHAI).replace(tzinfo=None)
 
 
 @shared_task(name="sync_members", bind=True)
@@ -249,6 +314,26 @@ def sync_seminar_attendance(
             check_time_to=check_time_to,
         )
         observed = observed_seminar_names(flows, id_to_name=user_id_to_name)
+        # An approved makeup card is attendance too. The flow endpoint only
+        # returns records already in effect, so a card approved shortly before
+        # the sync can be missing there; the remedy endpoint is authoritative
+        # and the server unions the two lists.
+        try:
+            remedies = query_user_remedies(
+                client,
+                user_ids=user_ids,
+                check_time_from=check_time_from,
+                check_time_to=check_time_to,
+            )
+        except Exception as exc:  # noqa: BLE001 - flows still count
+            logger.warning("Skipping makeup-card lookup: %s", exc)
+            remedies = []
+        remedy_names = remedy_seminar_names(
+            remedies,
+            id_to_name=user_id_to_name,
+            window_from=check_time_from,
+            window_to=check_time_to,
+        )
         report_sync_result(
             webhook_url,
             status="completed",
@@ -257,9 +342,10 @@ def sync_seminar_attendance(
                 "week": week,
                 "seminar_date": seminar_date,
                 "observed_names": observed,
+                "remedy_names": remedy_names,
             },
         )
-        return {"count": len(observed)}
+        return {"count": len(observed), "remedy_count": len(remedy_names)}
     except Exception as exc:  # noqa: BLE001
         logger.error("sync_seminar_attendance failed: %s", exc, exc_info=True)
         report_sync_result(
@@ -276,8 +362,13 @@ def sync_seminar_leaves(
     app_token: str,
     table_id: str,
     week: int,
+    seminar_date: Optional[str] = None,
+    window_from: Optional[int] = None,
+    window_to: Optional[int] = None,
+    user_ids: Optional[list[str]] = None,
+    user_id_to_name: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Seminar leave requests for one week."""
+    """Seminar leave requests for one week, from the bitable and the approvals."""
     try:
         client = _client()
         records = search_records(
@@ -290,13 +381,21 @@ def sync_seminar_leaves(
             ],
         )
         rows = leave_rows(records, week=week)
+        approval_rows = _approval_leaves(
+            client,
+            seminar_date=seminar_date,
+            window_from=window_from,
+            window_to=window_to,
+            user_ids=user_ids or [],
+            user_id_to_name=user_id_to_name or {},
+        )
         report_sync_result(
             webhook_url,
             status="completed",
             kind="seminar_leaves",
-            data={"week": week, "leaves": rows},
+            data={"week": week, "leaves": rows, "approval_leaves": approval_rows},
         )
-        return {"count": len(rows)}
+        return {"count": len(rows), "approval_count": len(approval_rows)}
     except Exception as exc:  # noqa: BLE001
         logger.error("sync_seminar_leaves failed: %s", exc, exc_info=True)
         report_sync_result(

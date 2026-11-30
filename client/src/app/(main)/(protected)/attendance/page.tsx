@@ -30,6 +30,7 @@ import { useCurrentSemester } from "@/hooks/useCurrentSemester";
 import { useSeminarMissed } from "@/hooks/useSeminarMissed";
 import { exportDailyAttendance, getSemesters, setSeminarManual } from "@/lib/api";
 import { defaultStatsWeek } from "@/lib/dashboardWeek";
+import { parseNameList } from "@/lib/nameList";
 import { Semester, WEEKDAY_NAMES } from "@/lib/schema";
 import { readSeminarView, writeSeminarView, type SeminarView } from "@/lib/seminarView";
 import { toast } from "sonner";
@@ -40,14 +41,6 @@ function statusClass(status: string): string {
 	if (status === "迟到") return "text-amber-600 dark:text-amber-400";
 	if (status === "上课") return "text-blue-600 dark:text-blue-400";
 	return "text-muted-foreground";
-}
-
-/** Each non-empty line is one name, so a pasted roster works as-is. */
-function parseNameLines(text: string): string[] {
-	return text
-		.split(/\r?\n/)
-		.map((name) => name.trim())
-		.filter(Boolean);
 }
 
 /** Tabs reachable from other pages via `?tab=`; anything else falls back to 日常考勤. */
@@ -78,6 +71,10 @@ function AttendancePageContent() {
 
 	const [rosterText, setRosterText] = useState("");
 	const [leaveText, setLeaveText] = useState("");
+	// Parsed once per keystroke so the buttons, the counts and the submit all
+	// agree on what the pasted text means.
+	const rosterNames = useMemo(() => parseNameList(rosterText), [rosterText]);
+	const leaveNames = useMemo(() => parseNameList(leaveText), [leaveText]);
 	const [seminarView, setSeminarView] = useState<SeminarView>("override");
 	const [isSubmitting, setIsSubmitting] = useState(false);
 	const [isLeaveSubmitting, setIsLeaveSubmitting] = useState(false);
@@ -96,18 +93,28 @@ function AttendancePageContent() {
 		if (semester) writeSeminarView(semester.id, activeWeek, nextView);
 	};
 
-	// Prefill both rosters from the effective lists once per week. The sentinel
-	// keeps a later refetch (e.g. after a sync) from clobbering what the user is
-	// typing into the textareas.
+	// The two textareas hold this week's manual overwrite and nothing else.
+	// Switching weeks clears them immediately, so the previous week's names can
+	// never be read as this week's roster; the effect below refills them from
+	// that week's own override once its data arrives.
 	const prefilledKey = useRef("");
 	useEffect(() => {
-		if (!semester || !seminar) return;
-		const key = `${semester.id}:${seminar.week}:${seminar.seminar_date}`;
+		prefilledKey.current = "";
+		setRosterText("");
+		setLeaveText("");
+	}, [semester?.id, activeWeek]);
+
+	// Refill only from the saved manual lists. A week without an override has
+	// nothing to remember, so the fields stay empty instead of echoing the
+	// clock-in roster back as if the user had typed it.
+	useEffect(() => {
+		if (!semester || !seminar || seminar.week !== activeWeek) return;
+		const key = `${semester.id}:${seminar.week}`;
 		if (prefilledKey.current === key) return;
 		prefilledKey.current = key;
-		setRosterText(seminar.attended.join("\n"));
-		setLeaveText(seminar.leave.map((item) => item.member_name).join("\n"));
-	}, [semester, seminar]);
+		setRosterText(seminar.manual_attended.join("\n"));
+		setLeaveText(seminar.manual_leave.join("\n"));
+	}, [semester, seminar, activeWeek]);
 
 	useEffect(() => {
 		getSemesters()
@@ -147,8 +154,7 @@ function AttendancePageContent() {
 
 	const handleOverwrite = async () => {
 		if (!semester) return;
-		const names = parseNameLines(rosterText);
-		if (names.length === 0) {
+		if (rosterNames.length === 0) {
 			toast.error("请粘贴实际到场名单。");
 			return;
 		}
@@ -157,11 +163,13 @@ function AttendancePageContent() {
 			const response = await setSeminarManual({
 				semester_id: semester.id,
 				week: activeWeek,
-				observed_names: names,
+				observed_names: rosterNames,
 			});
 			toast.success(`已按该列表覆写为 ${response.count} 人到场。`);
 			switchSeminarView("override");
-			await refetch();
+			// The absence chart is aggregated from the same rows, so refreshing
+			// only the roster would leave the chart showing the old count.
+			await Promise.all([refetch(), refetchMissed()]);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : "覆写到场名单失败。");
 		} finally {
@@ -171,8 +179,7 @@ function AttendancePageContent() {
 
 	const handleOverwriteLeave = async () => {
 		if (!semester) return;
-		const names = parseNameLines(leaveText);
-		if (names.length === 0) {
+		if (leaveNames.length === 0) {
 			toast.error("请粘贴实际请假名单。");
 			return;
 		}
@@ -181,10 +188,12 @@ function AttendancePageContent() {
 			const response = await setSeminarManual({
 				semester_id: semester.id,
 				week: activeWeek,
-				leave_names: names,
+				leave_names: leaveNames,
 			});
 			toast.success(`已按该列表覆写为 ${response.leave_count} 人请假。`);
-			await refetch();
+			// Leave weeks are exempt from the absence count, so the chart has to
+			// follow the overwrite too.
+			await Promise.all([refetch(), refetchMissed()]);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : "覆写请假名单失败。");
 		} finally {
@@ -456,16 +465,28 @@ function AttendancePageContent() {
 									<Textarea
 										id="roster-text"
 										rows={5}
-										placeholder={"张三\n李四\n王五"}
+										placeholder={"张三、李四\n王五, 赵六"}
 										value={rosterText}
 										onChange={(event) => setRosterText(event.target.value)}
 									/>
 									<p className="text-xs text-muted-foreground">
-										每行一个姓名，粘贴后按该列表整周覆写。
+										支持换行、逗号、顿号、分号、制表符分隔，粘贴后按该列表整周覆写。
 									</p>
-									<Button variant="outline" onClick={handleOverwrite} disabled={isSubmitting}>
-										按该列表覆写
-									</Button>
+									<div className="flex flex-wrap items-center gap-3">
+										<Button
+											variant="outline"
+											onClick={handleOverwrite}
+											disabled={isSubmitting || rosterNames.length === 0}
+										>
+											{isSubmitting ? (
+												<Loader2 className="mr-2 h-4 w-4 animate-spin" />
+											) : null}
+											按该列表覆写
+										</Button>
+										<span className="text-xs text-muted-foreground">
+											已识别 {rosterNames.length} 人
+										</span>
+									</div>
 								</div>
 								<div className="space-y-2">
 									<Label htmlFor="leave-text">
@@ -475,20 +496,28 @@ function AttendancePageContent() {
 									<Textarea
 										id="leave-text"
 										rows={5}
-										placeholder={"张三\n李四\n王五"}
+										placeholder={"张三、李四\n王五, 赵六"}
 										value={leaveText}
 										onChange={(event) => setLeaveText(event.target.value)}
 									/>
 									<p className="text-xs text-muted-foreground">
-										每行一个姓名，粘贴后按该列表整周覆写。
+										支持换行、逗号、顿号、分号、制表符分隔，粘贴后按该列表整周覆写。
 									</p>
-									<Button
-										variant="outline"
-										onClick={handleOverwriteLeave}
-										disabled={isLeaveSubmitting}
-									>
-										按该列表覆写
-									</Button>
+									<div className="flex flex-wrap items-center gap-3">
+										<Button
+											variant="outline"
+											onClick={handleOverwriteLeave}
+											disabled={isLeaveSubmitting || leaveNames.length === 0}
+										>
+											{isLeaveSubmitting ? (
+												<Loader2 className="mr-2 h-4 w-4 animate-spin" />
+											) : null}
+											按该列表覆写
+										</Button>
+										<span className="text-xs text-muted-foreground">
+											已识别 {leaveNames.length} 人
+										</span>
+									</div>
 								</div>
 							</div>
 						</CardContent>

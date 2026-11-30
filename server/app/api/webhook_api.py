@@ -12,6 +12,8 @@ from typing import Any, Dict, Optional
 from uuid import UUID
 
 from app.database.crud.attendance_crud import (
+    APPROVAL_SOURCE,
+    FLOW_SOURCE,
     AttendanceGroupCreate,
     AttendanceGroupMemberInput,
     DailyAttendanceCreate,
@@ -220,36 +222,54 @@ def _apply_daily_attendance(
 def _apply_seminar_attendance(
     db: Session, semester_id: UUID, week: int, data: Dict[str, Any]
 ) -> int:
-    names = [str(name) for name in (data.get("observed_names") or []) if name]
+    # Approved makeup cards are attendance in the same sense as a clock-in, and
+    # the two lists come from different endpoints, so they are unioned here.
+    names = {
+        str(name)
+        for name in (data.get("observed_names") or [])
+        + (data.get("remedy_names") or [])
+        if name
+    }
     seminar_date = _parse_iso_date(data.get("seminar_date"))
     return seminar_attendance_crud.replace_flow_rows(
         db,
         semester_id=semester_id,
         week=week,
-        observed_names=names,
+        observed_names=sorted(names),
         seminar_date=seminar_date,
     )
 
 
 def _apply_seminar_leaves(
-    db: Session, semester_id: UUID, week: int, leaves: list[Dict[str, Any]]
+    db: Session, semester_id: UUID, week: int, data: Dict[str, Any]
 ) -> int:
-    rows = []
-    for item in leaves:
-        member_name = str(item.get("member_name") or "").strip()
-        if not member_name:
-            continue
-        rows.append(
-            SeminarLeaveCreate(
-                semester_id=semester_id,
-                week=week,
-                member_name=member_name,
-                reason=item.get("reason") or None,
+    """Store both leave sources, each replacing only its own rows.
+
+    The leave bitable and the approved Feishu attendance leaves answer
+    different questions, so one sync must not wipe the other's rows.
+    """
+    applied = 0
+    for source, key in (
+        (FLOW_SOURCE, "leaves"),
+        (APPROVAL_SOURCE, "approval_leaves"),
+    ):
+        rows = []
+        for item in data.get(key) or []:
+            member_name = str(item.get("member_name") or "").strip()
+            if not member_name:
+                continue
+            rows.append(
+                SeminarLeaveCreate(
+                    semester_id=semester_id,
+                    week=week,
+                    member_name=member_name,
+                    reason=item.get("reason") or None,
+                )
             )
+        applied += seminar_leave_crud.replace_source_rows(
+            db, semester_id=semester_id, week=week, rows=rows, source=source
         )
-    return seminar_leave_crud.replace_flow_rows(
-        db, semester_id=semester_id, week=week, rows=rows
-    )
+    return applied
 
 
 def _apply_schedule(
@@ -339,9 +359,7 @@ def receive_sync_result(
                 applied = _apply_seminar_attendance(db, semester_id, week, data)
             elif payload.kind == "seminar_leaves":
                 week = int(data.get("week") or run.week or 0)
-                applied = _apply_seminar_leaves(
-                    db, semester_id, week, data.get("leaves") or []
-                )
+                applied = _apply_seminar_leaves(db, semester_id, week, data)
             elif payload.kind == "schedule":
                 applied = _apply_schedule(db, semester_id, data.get("entries") or [])
 

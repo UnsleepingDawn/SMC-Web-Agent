@@ -21,7 +21,7 @@
 | 通讯录 | `contact:user.base:readonly`、`contact:user.employee_id:readonly` | 读取成员姓名、工号、邮箱、手机、部门 |
 | 通讯录 | `contact:user.id:readonly` | 拿到 `open_id` / `union_id` / `user_id` 三种 ID |
 | 多维表格 | `bitable:app:readonly`、`bitable:app` | 读取组会表、周报表、请假表、课表 |
-| 考勤 | `attendance:task:readonly`、`attendance:rule:readonly` | 读取考勤组与打卡流水（考勤模块预留） |
+| 考勤 | `attendance:task:readonly`、`attendance:rule:readonly` | 读取考勤组、打卡流水、补卡记录与假勤审批（组会考勤与组会请假用） |
 | 消息与群组 | `im:message:send_as_bot`、`im:message` | 发送组会预告与周报总结 |
 | 消息与群组 | `im:resource` | 上传/发送图片（如需带图预告） |
 
@@ -41,7 +41,7 @@
 | --- | --- |
 | `seminar_*` | 组会表：姓名、年级、导师、培养类型、在读情况、飞书账号、学号、`_Track`、分享主题、摘要、上次/近期讲组会时间、是否确认、会议室、线下指导老师 |
 | `weekly_report_*` | 周报表：汇报人、附件、文档链接、`_Week`、`WeekdayValid` |
-| `seminar_leave_*` | 请假表（考勤模块预留） |
+| `seminar_leave_*` | 请假表：请假人、请假原因、`_Week`（组会请假的另一来源是飞书假勤审批，见 §6.2） |
 | `schedule_*` | 课表（考勤模块预留） |
 
 同步周报时用到了 `_Week` 与 `WeekdayValid` 两个筛选条件，字段名区分大小写。
@@ -61,7 +61,25 @@
 
 如果应用没有考勤权限，`sync_members` 会跳过考勤组查询并继续（记一条 warning），此时 `need_attendance` 全部为 `false`，周报统计会没有「应提交」名单。落地考勤模块前请先确认权限与测试数据。
 
-## 6. 排查
+## 6. 组会出勤与请假的数据来源
+
+「组会考勤」页的两个名单来自三个不同接口，口径必须写清，否则同一个人会在两处得到不同结论。
+
+### 6.1 出勤：打卡流水 + 补卡记录
+
+- `POST attendance/v1/user_flows/query` 拉组会时段（前后各放宽 30 分钟）的打卡流水。只把「真实打卡」算作出勤：`type` 为 `0` 用户打卡、`1` 管理员修改、`2` 用户补卡、`5` 考勤机、`6` 极速打卡、`7` 开放平台导入都算；`3` 系统自动生成与 `4` 下班免打卡不算 —— 前者可能替没到场的人兜底，后者正是请假 / 外出的形态。
+- `POST attendance/v1/user_task_remedys/query` 单独拉「已通过」的补卡记录。流水接口只返回已经生效的打卡记录，刚审批通过的补卡可能还查不到，所以补卡走这条权威接口，两个名单在 server 侧取并集。撤回补卡（`status=4`）下次同步就会把出勤去掉。
+
+### 6.2 请假：请假多维表格 + 飞书假勤审批
+
+- 请假多维表格照旧按 `_Week` 过滤，写入 `source=flow`。
+- `POST attendance/v1/user_approvals/query`（`status=2` 已通过、`check_date_type=PeriodTime`）拉组会当天的审批请假，写入 `source=approval`。
+- 判定口径：请假区间与组会时段 `[开始-30分钟, 结束+30分钟]` 有交集才计入。只请了当天上午并不覆盖组会，不计入。
+- 两个来源是并集而不是互斥：任意一条记录都能免除该周的组会义务。人工覆写仍然优先，一旦手工覆写就只读手工行（`source=manual`）。
+
+数据权限：这两个接口都要求 `attendance:task:readonly`，返回范围还受「考勤管理后台 → 数据权限」限制，覆盖不到考勤组时返回 `1220005 No scope`。审批查询要求 `check_date_to` 不晚于「当天 + 1 天」，所以组会日期在更远未来时会跳过审批查询，只同步多维表格。
+
+## 7. 排查
 
 | 现象 | 可能原因 |
 | --- | --- |

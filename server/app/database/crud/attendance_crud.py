@@ -22,6 +22,13 @@ from sqlalchemy.orm import Session
 # written from the attendance page, and an override hides the flow rows for the
 # same week wherever the effective roster is computed.
 FLOW_SOURCE = "flow"
+# Leave rows read from the Feishu attendance approvals. They describe the same
+# week as the leave bitable and are merged with it, never treated as an override.
+APPROVAL_SOURCE = "approval"
+# Rows written by hand from the attendance page.
+MANUAL_SOURCE = "manual"
+# Sources the sync owns: replacing them never touches a manual overwrite.
+SYNCED_SOURCES = (FLOW_SOURCE, APPROVAL_SOURCE)
 
 
 class DailyAttendanceCreate(BaseModel):
@@ -356,8 +363,9 @@ class CRUDSeminarLeave(CRUDBase[SeminarLeave, SeminarLeaveCreate, BaseModel]):
     ) -> List[SeminarLeave]:
         """The effective leave list for one week.
 
-        A week holding any override row is read from the override rows alone,
-        so the synced list only applies to weeks without an overwrite.
+        A manual overwrite wins outright. Without one, the leave bitable rows
+        and the approved Feishu attendance leaves are merged: they are two
+        independent records of the same fact, and either one excuses the week.
         """
         rows = (
             db.query(SeminarLeave)
@@ -365,45 +373,80 @@ class CRUDSeminarLeave(CRUDBase[SeminarLeave, SeminarLeaveCreate, BaseModel]):
             .order_by(SeminarLeave.member_name)
             .all()
         )
-        override = [row for row in rows if row.source != FLOW_SOURCE]
-        return override or rows
+        manual = [row for row in rows if row.source not in SYNCED_SOURCES]
+        if manual:
+            return manual
+        # One row per member: prefer the one that carries a reason. The chosen
+        # object is returned as-is, because rewriting its fields in memory
+        # would mark the row dirty and persist a value from a sibling row.
+        merged: Dict[str, SeminarLeave] = {}
+        for row in rows:
+            name = str(row.member_name)
+            current = merged.get(name)
+            if current is None or (not current.reason and row.reason):
+                merged[name] = row
+        return [merged[name] for name in sorted(merged)]
+
+    def manual_names_by_week(
+        self, db: Session, *, semester_id: UUID, week: int
+    ) -> List[str]:
+        """The names saved by the week's manual overwrite, empty when there is none."""
+        rows = (
+            db.query(SeminarLeave.member_name)
+            .filter(
+                SeminarLeave.semester_id == semester_id,
+                SeminarLeave.week == week,
+                SeminarLeave.source.notin_(SYNCED_SOURCES),
+            )
+            .order_by(SeminarLeave.member_name)
+            .all()
+        )
+        return [str(name) for (name,) in rows if name]
 
     def weeks_by_member(self, db: Session, *, semester_id: UUID) -> Dict[str, set]:
         """The weeks each member was on leave, keyed by name.
 
-        A week holding any override row is read from the override rows alone,
-        so the synced list only applies to weeks without an overwrite.
+        A week holding a manual overwrite is read from the manual rows alone,
+        so the synced lists only apply to weeks without an overwrite. The leave
+        bitable and the attendance approvals are merged, not exclusive.
         """
         rows = (
             db.query(SeminarLeave.member_name, SeminarLeave.week, SeminarLeave.source)
             .filter(SeminarLeave.semester_id == semester_id)
             .all()
         )
-        override_weeks = {int(week) for _, week, source in rows if source != FLOW_SOURCE}
+        manual_weeks = {
+            int(week) for _, week, source in rows if source not in SYNCED_SOURCES
+        }
         weeks: Dict[str, set] = {}
         for name, week, source in rows:
-            if source == FLOW_SOURCE and int(week) in override_weeks:
+            if source in SYNCED_SOURCES and int(week) in manual_weeks:
                 continue
             weeks.setdefault(str(name), set()).add(int(week))
         return weeks
 
-    def replace_flow_rows(
+    def replace_source_rows(
         self,
         db: Session,
         *,
         semester_id: UUID,
         week: int,
         rows: Iterable[SeminarLeaveCreate],
+        source: str = FLOW_SOURCE,
     ) -> int:
-        """Replace the synced rows only, leaving override rows untouched."""
+        """Replace one source's rows for the week, leaving every other source alone.
+
+        The leave bitable and the attendance approvals are separate sources on
+        purpose: syncing one must not drop the rows the other contributed.
+        """
         db.query(SeminarLeave).filter(
             SeminarLeave.semester_id == semester_id,
             SeminarLeave.week == week,
-            SeminarLeave.source == FLOW_SOURCE,
+            SeminarLeave.source == source,
         ).delete(synchronize_session=False)
         count = 0
         for row in rows:
-            db.add(SeminarLeave(**row.model_dump()))
+            db.add(SeminarLeave(**(row.model_dump() | {"source": source})))
             count += 1
         db.commit()
         return count
@@ -415,7 +458,7 @@ class CRUDSeminarLeave(CRUDBase[SeminarLeave, SeminarLeaveCreate, BaseModel]):
         semester_id: UUID,
         week: int,
         member_names: Iterable[str],
-        source: str = "manual",
+        source: str = MANUAL_SOURCE,
     ) -> int:
         """Replace the week's override rows, keeping the synced rows intact.
 
@@ -425,7 +468,7 @@ class CRUDSeminarLeave(CRUDBase[SeminarLeave, SeminarLeaveCreate, BaseModel]):
         db.query(SeminarLeave).filter(
             SeminarLeave.semester_id == semester_id,
             SeminarLeave.week == week,
-            SeminarLeave.source != FLOW_SOURCE,
+            SeminarLeave.source.notin_(SYNCED_SOURCES),
         ).delete(synchronize_session=False)
         count = 0
         for name in member_names:

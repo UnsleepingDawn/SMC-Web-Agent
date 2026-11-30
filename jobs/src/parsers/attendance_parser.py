@@ -10,15 +10,25 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 # Fallback field codes; callers should resolve them from the fields endpoint.
 FIELD_CODE_DATE = "51201"
 FIELD_CODE_RESULT = "51503-1-1"
 
-# Record types that mean "the member clocked in themselves".
-ATTENDED_FLOW_TYPES = (0, 6)
+# Record types that mean "the member actually clocked in". Feishu reports how
+# the record was produced: 0 user clock-in, 1 admin edit, 2 user makeup card,
+# 3 system generated, 4 no clock-in required, 5 attendance machine, 6 quick
+# clock-in, 7 open-platform import. An earlier list of (0, 6) read 6 as a
+# makeup card, which it is not, and left approved makeup cards (2) out of the
+# seminar roster entirely.
+# 3 and 4 stay out on purpose: a system row can stand in for someone who never
+# showed up, and "no clock-in required" is what an approved leave looks like.
+ATTENDED_FLOW_TYPES = (0, 1, 2, 5, 6, 7)
 
 
 def _parse_date(value: Any) -> Optional[date]:
@@ -90,7 +100,7 @@ def observed_seminar_names(
     *,
     id_to_name: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Names that clocked in at the seminar, keeping only self clock-ins."""
+    """Names that clocked in at the seminar, keeping only real clock-ins."""
     mapping = id_to_name or {}
     names: List[str] = []
     seen: set[str] = set()
@@ -105,4 +115,60 @@ def observed_seminar_names(
         seen.add(name)
         names.append(name)
     logger.info("Parsed %d seminar clock-ins", len(names))
+    return names
+
+
+def _remedy_timestamp(remedy: Dict[str, Any]) -> Optional[int]:
+    """When the makeup card applies, as a seconds timestamp."""
+    raw = str(remedy.get("time") or "").strip()
+    if raw.isdigit():
+        return int(raw)
+    # `time` is documented but not always filled for older records; the human
+    # readable field is in the attendance group's timezone, which is Shanghai
+    # for this tenant.
+    text = str(remedy.get("remedy_time") or "").strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.strptime(text, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+    return int(moment.replace(tzinfo=SHANGHAI).timestamp())
+
+
+def remedy_seminar_names(
+    remedies: List[Dict[str, Any]],
+    *,
+    id_to_name: Optional[Dict[str, str]] = None,
+    window_from: Optional[int] = None,
+    window_to: Optional[int] = None,
+) -> List[str]:
+    """Names whose approved makeup card falls inside the seminar window.
+
+    A makeup card corrects a missed clock-in, so it is attendance in exactly
+    the same sense as a real one. The flow endpoint only returns clock-in
+    records that are already in effect, so a card approved shortly before the
+    sync may not appear there yet; the remedy endpoint is the authoritative
+    list and the two are unioned by the server.
+    """
+    mapping = id_to_name or {}
+    names: List[str] = []
+    seen: set[str] = set()
+    for remedy in remedies:
+        if str(remedy.get("status")) != "2":
+            continue
+        moment = _remedy_timestamp(remedy)
+        if moment is None:
+            continue
+        if window_from is not None and moment < window_from:
+            continue
+        if window_to is not None and moment >= window_to:
+            continue
+        user_id = str(remedy.get("user_id") or "")
+        name = mapping.get(user_id) or ""
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    logger.info("Parsed %d seminar makeup cards", len(names))
     return names

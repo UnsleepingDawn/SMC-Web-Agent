@@ -324,10 +324,14 @@ export interface SeminarAttendanceSummary {
 	flow_attended: string[];
 	flow_absent: string[];
 	has_override: boolean;
+	/** The week's saved manual attendance list; empty when it was never overwritten. */
+	manual_attended: string[];
 	/** True when the week's leave list was overwritten by hand. */
 	has_leave_override: boolean;
 	/** Effective leave list: the manual one when it exists, else the synced one. */
 	leave: { member_name: string; reason: string | null }[];
+	/** The week's saved manual leave list; empty when it was never overwritten. */
+	manual_leave: string[];
 	course_exempt: string[];
 	source: "flow" | "manual";
 }

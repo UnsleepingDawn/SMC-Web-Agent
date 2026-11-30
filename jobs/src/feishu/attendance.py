@@ -143,3 +143,72 @@ def query_user_flows(
         flows.extend(data.get("user_flow_results") or [])
     return flows
 
+
+def query_user_remedies(
+    client: FeishuClient,
+    *,
+    user_ids: List[str],
+    check_time_from: int,
+    check_time_to: int,
+    status: int = 2,
+) -> List[Dict[str, Any]]:
+    """Makeup cards inside the time window (unix seconds).
+
+    ``status=2`` is approved; a revoked card (4) is left out, so withdrawing an
+    approval takes the attendance away again on the next sync.
+    """
+    remedies: List[Dict[str, Any]] = []
+    for start in range(0, len(user_ids), 50):
+        chunk = user_ids[start : start + 50]
+        if not chunk:
+            continue
+        data = client.request(
+            "POST",
+            "attendance/v1/user_task_remedys/query",
+            params={"employee_type": "employee_id"},
+            json_body={
+                "user_ids": chunk,
+                "check_time_from": str(check_time_from),
+                "check_time_to": str(check_time_to),
+                "status": status,
+            },
+        )
+        remedies.extend(data.get("user_remedys") or [])
+    return remedies
+
+
+def query_user_approvals(
+    client: FeishuClient,
+    *,
+    user_ids: List[str],
+    check_date_from: date,
+    check_date_to: date,
+    status: int = 2,
+) -> List[Dict[str, Any]]:
+    """Approved leave / overtime / outing records effective inside the date range.
+
+    ``check_date_type="PeriodTime"`` reads the period the approval applies to,
+    not when it was filed, which is the only thing the seminar cares about.
+    Leave only supports the approved and withdrawn statuses, so ``status=2``
+    is the only useful value here.
+    """
+    approvals: List[Dict[str, Any]] = []
+    for start in range(0, len(user_ids), 50):
+        chunk = user_ids[start : start + 50]
+        if not chunk:
+            continue
+        data = client.request(
+            "POST",
+            "attendance/v1/user_approvals/query",
+            params={"employee_type": "employee_id"},
+            json_body={
+                "user_ids": chunk,
+                "check_date_from": _yyyymmdd(check_date_from),
+                "check_date_to": _yyyymmdd(check_date_to),
+                "check_date_type": "PeriodTime",
+                "status": status,
+            },
+        )
+        approvals.extend(data.get("user_approvals") or [])
+    return approvals
+
